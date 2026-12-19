@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -169,6 +171,54 @@ def test_everyday_request_first_try(case, monkeypatch):
     assert (why is None) == RECORDED[case.id], (
         f"{case.id} is now {'correct' if why is None else 'wrong'} ({why}); update RECORDED and docs/bench-everyday.md"
     )
+
+
+def test_final_task_update_arrives_after_job_completion(monkeypatch):
+    """Force a receive timeout after the job ends but before its update arrives."""
+    case = next(c for c in CASES if c.id == "open-calculator-and-add")
+    connection = ws_connection
+    delayed = False
+    delivered = False
+
+    @asynccontextmanager
+    async def delayed_connection(handler, path):
+        nonlocal delayed, delivered
+        async with connection(handler, path) as ws:
+            pending = None
+
+            async def recv():
+                nonlocal pending, delayed, delivered
+                if pending is not None:
+                    raw, pending = pending, None
+                    delivered = True
+                    return raw
+                raw = await ws.recv()
+                if isinstance(raw, str):
+                    event = json.loads(raw)
+                    data = event["data"]
+                    if (
+                        event["type"] == "task.updated"
+                        and data.get("title") == case.text
+                        and data["state"] == "done"
+                    ):
+                        session = next(iter(handler.__self__.sessions))
+                        await asyncio.shield(session.job)
+                        assert session.job.done()
+                        # Keep the update for the next receive, forcing the
+                        # harness to handle a timeout with its job already done.
+                        pending = raw
+                        delayed = True
+                        raise TimeoutError
+                return raw
+
+            yield SimpleNamespace(send=ws.send, recv=recv)
+
+    monkeypatch.setattr(__name__ + ".ws_connection", delayed_connection)
+    mac, outcome = asyncio.run(run_case(case, monkeypatch))
+    assert delayed, "the final update must be withheld after job completion"
+    assert delivered, "the harness must keep receiving after the timeout"
+    assert outcome.state == "done"
+    assert case.check(mac, outcome) is None
 
 
 def test_ten_requests_and_their_sources():
