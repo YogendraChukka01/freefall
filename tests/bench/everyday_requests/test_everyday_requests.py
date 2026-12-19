@@ -196,11 +196,7 @@ def test_final_task_update_arrives_after_job_completion(monkeypatch):
                 if isinstance(raw, str):
                     event = json.loads(raw)
                     data = event["data"]
-                    if (
-                        event["type"] == "task.updated"
-                        and data.get("title") == case.text
-                        and data["state"] == "done"
-                    ):
+                    if event["type"] == "task.updated" and data.get("title") == case.text and data["state"] == "done":
                         session = next(iter(handler.__self__.sessions))
                         await asyncio.shield(session.job)
                         assert session.job.done()
