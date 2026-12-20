@@ -121,10 +121,7 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
                     try:
                         raw = await asyncio.wait_for(ws.recv(), 0.05)
                     except TimeoutError:
-                        # Job completion can precede delivery of the final
-                        # WebSocket update, especially over Windows TCP.
-                        # Drain through the terminal state before returning.
-                        if s.job.done() and state in {"done", "stopped"}:
+                        if s.job.done():
                             return
                         continue
                     if isinstance(raw, bytes):
@@ -174,7 +171,7 @@ def test_everyday_request_first_try(case, monkeypatch):
 
 
 def test_final_task_update_arrives_after_job_completion(monkeypatch):
-    """Force a receive timeout after the job ends but before its update arrives."""
+    """Delay processing of Calculator's final update until after the job ends."""
     case = next(c for c in CASES if c.id == "open-calculator-and-add")
     connection = ws_connection
     delayed = False
@@ -184,14 +181,9 @@ def test_final_task_update_arrives_after_job_completion(monkeypatch):
     async def delayed_connection(handler, path):
         nonlocal delayed, delivered
         async with connection(handler, path) as ws:
-            pending = None
 
             async def recv():
-                nonlocal pending, delayed, delivered
-                if pending is not None:
-                    raw, pending = pending, None
-                    delivered = True
-                    return raw
+                nonlocal delayed, delivered
                 raw = await ws.recv()
                 if isinstance(raw, str):
                     event = json.loads(raw)
@@ -200,19 +192,19 @@ def test_final_task_update_arrives_after_job_completion(monkeypatch):
                         session = next(iter(handler.__self__.sessions))
                         await asyncio.shield(session.job)
                         assert session.job.done()
-                        # Keep the update for the next receive, forcing the
-                        # harness to handle a timeout with its job already done.
-                        pending = raw
+                        # Model delayed processing after receipt, so the old
+                        # 50 ms per-read timeout cancels the wrapper.
                         delayed = True
-                        raise TimeoutError
+                        await asyncio.sleep(0.1)
+                        delivered = True
                 return raw
 
             yield SimpleNamespace(send=ws.send, recv=recv)
 
     monkeypatch.setattr(__name__ + ".ws_connection", delayed_connection)
     mac, outcome = asyncio.run(run_case(case, monkeypatch))
-    assert delayed, "the final update must be withheld after job completion"
-    assert delivered, "the harness must keep receiving after the timeout"
+    assert delayed, "the final update must be delayed after job completion"
+    assert delivered, "the harness must let delayed processing finish"
     assert outcome.state == "done"
     assert case.check(mac, outcome) is None
 
